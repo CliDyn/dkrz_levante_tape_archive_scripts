@@ -222,6 +222,9 @@ if [ -n "${SLURM_JOB_ID:-}" ] && ! $DRY_RUN; then
     fi
 fi
 
+# Read the version before module purge, which takes git away
+VERSION_INFO=$({ git -C "$SCRIPT_DIR" log -1 --format='%H %cd %s'; git -C "$SCRIPT_DIR" status --short; } 2>&1)
+
 module purge
 module load packems tape 2>/dev/null
 
@@ -279,8 +282,7 @@ flock -n 9 || die "Another archive.sh is already working on $STATE"
 if ! $DRY_RUN && [ "$SCRIPT_DIR" != "$TOOL" ] && { $UPDATE_TOOL || [ ! -f "$TOOL/archive.sh" ]; }; then
     mkdir -p "$TOOL" && cp "$SCRIPT_DIR"/{archive.sh,plan_awiesm3.py,delete_source.py} "$TOOL/" \
         || die "Cannot copy the scripts to $TOOL"
-    { git -C "$SCRIPT_DIR" log -1 --format='%H %cd %s'; git -C "$SCRIPT_DIR" status --short; } \
-        > "$TOOL/VERSION" 2>&1
+    echo "$VERSION_INFO" > "$TOOL/VERSION"
     log "Copied the scripts to $TOOL, follow-up jobs run that copy"
 fi
 
