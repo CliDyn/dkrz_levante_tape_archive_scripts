@@ -73,20 +73,26 @@ def archive_flags(dest, names):
 
 
 def planned_tars(state, name, cfg):
-    """Return (tar name, file name in the archive) for every planned tar ball."""
+    """Return (tar name, file name in the archive, keep) for every planned tar ball.
+
+    keep is set for the tar balls of files without a year in an archive of
+    part of a run (archive.sh --years): the experiment still uses them.
+    """
     plan = os.path.join(state, 'plan')
     tsv = os.path.join(plan, 'tars.tsv')
     if os.path.exists(tsv):
         result = []
         with open(tsv, **ENC) as f:
             for line in f:
-                t, compress = line.rstrip('\n').split('\t')[:2]
-                result.append((t, t + ('.zst' if compress == 'zstd' else '')))
+                cols = line.rstrip('\n').split('\t')
+                t, compress = cols[:2]
+                keep = len(cols) > 6 and cols[6] == 'keep'
+                result.append((t, t + ('.zst' if compress == 'zstd' else ''), keep))
         return result
     # State directories written before plan/tars.tsv existed
     ext = '.zst' if cfg.get('COMPRESS') == 'zstd' else ''
-    return [(t, t + ext) for t in sorted(f[:-len('.lst')] for f in os.listdir(plan)
-                                         if f.startswith(name + '_') and f.endswith('.tar.lst'))]
+    return [(t, t + ext, False) for t in sorted(f[:-len('.lst')] for f in os.listdir(plan)
+                                                if f.startswith(name + '_') and f.endswith('.tar.lst'))]
 
 
 def show(title, paths, limit=20):
@@ -164,7 +170,9 @@ def main():
         die('archive.sh did not finish with all checks passed (no ALL_OK in %s)' % state)
 
     planned = planned_tars(state, name, cfg)
-    tars = [t for t, _ in planned]
+    tars = [t for t, _, _ in planned]
+    if cfg.get('YEARS', 'all') != 'all':
+        print('Years:   ' + cfg['YEARS'])
     if not tars:
         die('no tar balls in the plan')
     unchecked = [t for t in tars if not (
@@ -182,7 +190,7 @@ def main():
         print('Skipping the tape check (--no-tape-check)')
     else:
         print('Checking that every tar ball is written to tape ...')
-        files = [f for _, f in planned]
+        files = [f for _, f, _ in planned]
         flags = archive_flags(dest, files)
         not_on_tape = [f for f, fl in zip(files, flags) if not fl.startswith('a')]
         if not_on_tape:
@@ -192,12 +200,13 @@ def main():
 
     # Compare each packed file with what it looked like when it was packed
     t0 = time.time()
-    entries = []
-    for t in tars:
+    entries, in_use = [], []
+    for t, _, keep in planned:
         with open(os.path.join(state, 'manifest', t + '.tsv'), **ENC) as f:
             for line in f:
-                entries.append(tuple(line.rstrip('\n').split('\t', 3)))
-    packed = set(e[3] for e in entries)
+                entry = tuple(line.rstrip('\n').split('\t', 3))
+                (in_use if keep else entries).append(entry)
+    packed = set(e[3] for e in entries + in_use)
     delete, changed, gone = [], [], 0
     nbytes = 0
     for result, path, size in pool.map(check_entry, entries, chunksize=256):
@@ -219,6 +228,8 @@ def main():
     print('')
     print('Files to delete: %d (%.1f GB)' % (len(delete), nbytes / 1e9))
     print('Already gone:    %d' % gone)
+    if in_use:
+        print('Packed without a year, kept for the running experiment: %d' % len(in_use))
     show('Changed since packing, kept', changed)
     show('Never packed, kept', leftovers)
 

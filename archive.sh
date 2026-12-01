@@ -57,6 +57,8 @@ usage() {
     echo "  --max-gb N        Maximum tar ball size in GB (generic: before compression, default 200;"
     echo "                    awiesm3: on tape, default 300)"
     echo "  --min-gb N        awiesm3: smaller variables are bundled (default 10)"
+    echo "  --years Y0-Y1     awiesm3: only these model years, for a run that is still going on."
+    echo "                    Files without a year are packed as a snapshot and never deleted"
     echo "  --zstd            generic: compress tar balls with zstd (.tar.zst), using all CPUs of the job."
     echo "                    awiesm3 decides per tar ball and always compresses where it pays off"
     echo "  --zstd-level N    zstd compression level (default 3, implies --zstd)"
@@ -93,6 +95,7 @@ WINDOW=3
 TARGET_GB=190
 MAX_GB=""
 MIN_GB=10
+YEARS=""
 STAGING=""
 STATE=""
 GROUP=""
@@ -111,6 +114,7 @@ while [[ $# -gt 0 ]]; do
         --target-gb) TARGET_GB=$2; shift ;;
         --max-gb) MAX_GB=$2; shift ;;
         --min-gb) MIN_GB=$2; shift ;;
+        --years) YEARS=$2; shift ;;
         --group) GROUP=$2; shift ;;
         --zstd) ZSTD_LEVEL=${ZSTD_LEVEL:-3} ;;
         --zstd-level) ZSTD_LEVEL=$2; shift ;;
@@ -140,6 +144,13 @@ SOURCE=$(realpath -e "${POSITIONAL[0]}") || die "Source does not exist: ${POSITI
 DEST=${POSITIONAL[1]%/}
 [[ $DEST == /hsm/* ]] || die "Destination must be in the archive (/hsm/...): $DEST"
 NAME=$(basename "$SOURCE")
+# A part of a run gets its own name, and with it its own state and staging folders
+if [ -n "$YEARS" ]; then
+    [ "$MODE" = awiesm3 ] || die "--years needs --mode awiesm3"
+    [[ $YEARS =~ ^([0-9]{4,})-([0-9]{4,})$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] \
+        || die "--years needs FIRST-LAST, e.g. 1850-2049: $YEARS"
+    NAME="${NAME}_${YEARS}"
+fi
 
 if [ -z "$STAGING" ]; then
     STAGING="/scratch/${USER:0:1}/${USER}/archive_staging/${NAME}"
@@ -231,6 +242,7 @@ echo "  Staging:        $STAGING"
 echo "  State:          $STATE"
 echo "  Group:          $GROUP"
 if [ "$MODE" = awiesm3 ]; then
+    echo "  Years:          ${YEARS:-all}"
     echo "  Tar size:       ${MIN_GB}-${MAX_GB}GB on tape"
     echo "  Compression:    zstd level $ZSTD_LEVEL where it pays off, $THREADS threads"
 else
@@ -281,13 +293,18 @@ if [ -f "$CONFIG" ]; then
     old=$(awk -F '\t' '$1 == "COMPRESS" {print $2}' "$CONFIG")
     [ "${old:-none}" = "$COMPRESS" ] \
         || die "$STATE was used with compression '${old:-none}', this run uses '$COMPRESS'"
+    old=$(awk -F '\t' '$1 == "YEARS" {print $2}' "$CONFIG")
+    [ "${old:-all}" = "${YEARS:-all}" ] || die "$STATE was used for years '${old:-all}', this run uses '${YEARS:-all}'"
 else
-    printf 'SOURCE\t%s\nDEST\t%s\nNAME\t%s\nCOMPRESS\t%s\nMODE\t%s\n' \
-        "$SOURCE" "$DEST" "$NAME" "$COMPRESS" "$MODE" > "$CONFIG"
+    printf 'SOURCE\t%s\nDEST\t%s\nNAME\t%s\nCOMPRESS\t%s\nMODE\t%s\nYEARS\t%s\n' \
+        "$SOURCE" "$DEST" "$NAME" "$COMPRESS" "$MODE" "${YEARS:-all}" > "$CONFIG"
 fi
 
 # Archive folders this run creates get $GROUP at the end; existing ones are left alone
 if ! $DRY_RUN && [ ! -f "$STATE/new_dirs" ]; then
+    # A finished archive there would be overwritten (atlas cp --force)
+    ! atlas ls "$DEST/INDEX.txt" > /dev/null 2>&1 \
+        || die "$DEST already holds an archive (INDEX.txt); give each archive, and each --years part, its own folder"
     p=$DEST
     while [[ $p == /hsm/*/* ]] && ! atlas ls "$p/" > /dev/null 2>&1; do
         echo "$p"
@@ -314,7 +331,7 @@ if [ ! -f "$STATE/plan.ok" ]; then
     if [ "$MODE" = awiesm3 ]; then
         log "Planning tar balls with plan_awiesm3.py (scans the source and samples compression) ..."
         /usr/bin/python3 -I "$SCRIPT_DIR/plan_awiesm3.py" --min-gb "$MIN_GB" --max-gb "$MAX_GB" \
-            --zstd "$ZSTD" "$SOURCE" "$PLAN" > "$STATE/plan.log" 2>&1
+            ${YEARS:+--years "$YEARS"} --zstd "$ZSTD" "$SOURCE" "$PLAN" > "$STATE/plan.log" 2>&1
         rc=$?
         [ $rc -eq 0 ] || die "plan_awiesm3.py failed (exit $rc), see $STATE/plan.log"
     else
@@ -332,12 +349,15 @@ if [ "$MODE" = generic ] && [ ! -f "$PLAN/tars.tsv" ]; then
     done > "$PLAN/tars.tsv"
 fi
 
+# Column 7 'keep': files without a year in a --years part. The running
+# experiment may change them while they are packed, and they are never deleted.
 TARS=()
-declare -A EXT_OF=()
-while IFS=$'\t' read -r n c _; do
+declare -A EXT_OF=() KEEP_OF=()
+while IFS='|' read -r n c k; do
     TARS+=("$n")
     if [ "$c" = zstd ]; then EXT_OF[$n]=.zst; else EXT_OF[$n]=""; fi
-done < "$PLAN/tars.tsv"
+    if [ "$k" = keep ]; then KEEP_OF[$n]=true; else KEEP_OF[$n]=false; fi
+done < <(awk -F '\t' '{print $1 "|" $2 "|" $7}' "$PLAN/tars.tsv")
 TOTAL=${#TARS[@]}
 [ "$TOTAL" -gt 0 ] || die "No tar balls planned, see $STATE/plan.log"
 NFILES=$(for n in "${TARS[@]}"; do cat "$PLAN/$n.lst"; done | wc -l)
@@ -432,7 +452,7 @@ remote_md5() {
 }
 
 process_tar() {
-    local n=$1 ext=$2
+    local n=$1 ext=$2 keep=$3
     local f="$n$ext"
     local tarfile="$STAGING/$f" pid_md5="" pid_cmp="" ok=true rc l r
     local t0=$SECONDS
@@ -468,6 +488,10 @@ process_tar() {
         rc=$?
         if [ $rc -eq 0 ]; then
             touch "$STATE/compare/$n.ok"
+        elif [ $rc -eq 1 ] && $keep; then
+            # These files stay in the source, so a change since packing does not matter
+            echo "differences to the source tolerated, its files are not deleted" > "$STATE/compare/$n.ok"
+            echo "tar --compare: files changed since packing (tolerated), see $STATE/logs/$n.compare"
         else
             echo "tar --compare found differences (exit $rc), see $STATE/logs/$n.compare"
             ok=false
@@ -506,11 +530,20 @@ with open(sys.argv[1], encoding='utf-8', errors='surrogateescape') as lst, \
         path = line.rstrip('\n')
         if not path:
             continue
-        st = os.lstat(path)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue   # went away while packing, only tolerated for 'keep' tar balls
         kind = 'l' if stat.S_ISLNK(st.st_mode) else 'f' if stat.S_ISREG(st.st_mode) else 'o'
         out.write('%s\t%d\t%d\t%s\n' % (kind, st.st_size, st.st_mtime_ns, path))
 os.rename(sys.argv[2] + '~', sys.argv[2])
 EOF
+}
+
+# True if tar only complained about files that changed or went away while it ran
+only_changed() {
+    ! grep '^tar: ' "$1" | grep -qv -e 'file changed as we read it' -e 'File removed before we read it' \
+        -e 'Cannot stat: No such file or directory' -e 'Exiting with failure status due to previous errors'
 }
 
 staged_count() {
@@ -575,7 +608,9 @@ for n in "${TARS[@]}"; do
             rcs=($? 0)
         fi
         # tar exit 1 means a file changed while it was read, 2 a file could not be read
-        if [ "${rcs[0]}" -ne 0 ]; then
+        if [ "${rcs[0]}" -ne 0 ] && ${KEEP_OF[$n]} && only_changed "$STATE/logs/$n.tar.err"; then
+            log "$f: files changed while packing (tolerated, they stay in the source), see $STATE/logs/$n.tar.err"
+        elif [ "${rcs[0]}" -ne 0 ]; then
             fail "$f: tar exited with ${rcs[0]}, see $STATE/logs/$n.tar.err"
             break
         fi
@@ -597,7 +632,7 @@ for n in "${TARS[@]}"; do
         log "$f: packed $(awk -v r="$raw" -v s="$size" 'BEGIN {printf "%.1f GB into %.1f GB (%.1fx)", r / 1e9, s / 1e9, r / (s > 0 ? s : 1)}') in ${dt} s ($((raw / (dt > 0 ? dt : 1) / 1000000)) MB/s read)"
     fi
 
-    process_tar "$n" "$ext" > "$STATE/logs/$n.log" 2>&1 &
+    process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
 done
 
 log "Waiting for running uploads to finish ..."
