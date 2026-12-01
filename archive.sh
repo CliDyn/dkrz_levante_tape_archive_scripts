@@ -264,6 +264,7 @@ echo ""
 if ! $DRY_RUN; then
     STATUS=$(atlas status 2>&1)
     grep -q '^User:' <<<"$STATUS" || die "Not logged in to the archive. Run: module load tape && atlas login"
+    grep -q '^Session:.*expired' <<<"$STATUS" && die "The archive session has expired. Run: module load tape && atlas login"
     log "atlas $(grep '^Session:' <<<"$STATUS")"
 fi
 
