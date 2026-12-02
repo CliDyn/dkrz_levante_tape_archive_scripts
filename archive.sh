@@ -52,7 +52,10 @@ usage() {
     echo "  --md5             Compare md5sum of each local tar ball with the md5 stored in the archive"
     echo "  --compare         Compare each tar ball against the source files (tar --compare)"
     echo "  --delete-scratch  Remove each staged tar ball once all enabled checks passed (needs --md5)"
-    echo "  --window N        Max finished tar balls waiting on scratch (default 3, with --delete-scratch)"
+    echo "  --window N        Max tar balls on scratch, being packed or waiting for upload"
+    echo "                    (default 3, or 2*packers+1 with --packers; with --delete-scratch)"
+    echo "  --packers N       Pack N tar balls at the same time (default 1); helps when reading"
+    echo "                    the source, not the upload, limits the speed"
     echo "  --target-gb N     generic: target tar ball size in GB before compression (default 190)"
     echo "  --max-gb N        Maximum tar ball size in GB (generic: before compression, default 200;"
     echo "                    awiesm3: on tape, default 300)"
@@ -91,7 +94,8 @@ MD5=false
 COMPARE=false
 DELETE_SCRATCH=false
 DRY_RUN=false
-WINDOW=3
+WINDOW=""
+PACKERS=1
 TARGET_GB=190
 MAX_GB=""
 MIN_GB=10
@@ -111,6 +115,7 @@ while [[ $# -gt 0 ]]; do
         --compare) COMPARE=true ;;
         --delete-scratch) DELETE_SCRATCH=true ;;
         --window) WINDOW=$2; shift ;;
+        --packers) PACKERS=$2; shift ;;
         --target-gb) TARGET_GB=$2; shift ;;
         --max-gb) MAX_GB=$2; shift ;;
         --min-gb) MIN_GB=$2; shift ;;
@@ -138,6 +143,10 @@ case $MODE in
     *) die "Unknown mode: $MODE (generic or awiesm3)" ;;
 esac
 [[ $MARGIN_HOURS =~ ^[0-9]+$ ]] || die "--margin-hours needs a whole number: $MARGIN_HOURS"
+[[ $PACKERS =~ ^[1-9][0-9]*$ ]] || die "--packers needs a number of 1 or more: $PACKERS"
+WINDOW=${WINDOW:-$((PACKERS == 1 ? 3 : 2 * PACKERS + 1))}
+[[ $WINDOW =~ ^[0-9]+$ ]] && [ "$WINDOW" -gt "$PACKERS" ] \
+    || die "--window needs a number larger than --packers ($PACKERS): $WINDOW"
 
 SOURCE=$(realpath -e "${POSITIONAL[0]}") || die "Source does not exist: ${POSITIONAL[0]}"
 [ -d "$SOURCE" ] || die "Source is not a directory: $SOURCE"
@@ -184,6 +193,8 @@ if [ -n "$ZSTD_LEVEL" ]; then
     [[ $ZSTD_LEVEL =~ ^[0-9]+$ ]] || die "--zstd-level needs a number: $ZSTD_LEVEL"
     ZSTD=$(command -v zstd) || die "zstd not found in PATH"
     THREADS=${SLURM_CPUS_PER_TASK:-4}
+    # The packers share the CPUs
+    THREADS=$(( THREADS / PACKERS > 0 ? THREADS / PACKERS : 1 ))
     COMPRESS=zstd
 fi
 [ "$MODE" = awiesm3 ] && COMPRESS=per-tar
@@ -247,7 +258,7 @@ echo "  Group:          $GROUP"
 if [ "$MODE" = awiesm3 ]; then
     echo "  Years:          ${YEARS:-all}"
     echo "  Tar size:       ${MIN_GB}-${MAX_GB}GB on tape"
-    echo "  Compression:    zstd level $ZSTD_LEVEL where it pays off, $THREADS threads"
+    echo "  Compression:    zstd level $ZSTD_LEVEL where it pays off, $THREADS threads per packer"
 else
     echo "  Tar size:       ${TARGET_GB}GB (max ${MAX_GB}GB) before compression"
     if [ -n "$ZSTD" ]; then
@@ -258,6 +269,7 @@ else
 fi
 echo "  md5 check:      $MD5"
 echo "  tar compare:    $COMPARE"
+echo "  Packers:        $PACKERS"
 echo "  Delete scratch: $DELETE_SCRATCH (window $WINDOW)"
 if [ -n "$DEADLINE" ]; then
     echo "  New tar balls:  until $(date -d "@$DEADLINE" '+%F %T') (${MARGIN_HOURS}h before the time limit)"
@@ -549,8 +561,14 @@ only_changed() {
         -e 'Cannot stat: No such file or directory' -e 'Exiting with failure status due to previous errors'
 }
 
+# Finished tar balls waiting for upload; one being written is still called .tar~
 staged_count() {
     find "$STAGING" -type f \( -name '*.tar' -o -name '*.tar.zst' \) | wc -l
+}
+
+# Tar balls being packed: the main loop creates <staging>/<n>.packing, the packer removes it
+packing_count() {
+    find "$STAGING" -type f -name '*.packing' | wc -l
 }
 
 count_done() {
@@ -561,28 +579,81 @@ count_done() {
     echo $c
 }
 
+# Pack one tar ball into the staging folder and record its files
+pack_tar() {
+    local n=$1 ext=$2
+    local f="$n$ext" lst="$PLAN/$1.lst" t0=$SECONDS rcs raw size dt
+    log "$f: packing $(wc -l < "$lst") files ..."
+    rm -f "$STAGING/$f" "$STAGING/$f~" "$STATE/packed/$n"
+    if [ -n "$ext" ]; then
+        tar -b 2048 --index-file="$STATE/idx/$n.idx" -cvvf - -T "$lst" 2> "$STATE/logs/$n.tar.err" \
+            | "$ZSTD" "-$ZSTD_LEVEL" -T"$THREADS" -q -o "$STAGING/$f~" 2> "$STATE/logs/$n.zstd.err"
+        rcs=("${PIPESTATUS[@]}")
+    else
+        tar -b 2048 --index-file="$STATE/idx/$n.idx" -cvvf "$STAGING/$f~" -T "$lst" \
+            > /dev/null 2> "$STATE/logs/$n.tar.err"
+        rcs=($? 0)
+    fi
+    # tar exit 1 means a file changed while it was read, 2 a file could not be read
+    if [ "${rcs[0]}" -ne 0 ] && ${KEEP_OF[$n]} && only_changed "$STATE/logs/$n.tar.err"; then
+        log "$f: files changed while packing (tolerated, they stay in the source), see $STATE/logs/$n.tar.err"
+    elif [ "${rcs[0]}" -ne 0 ]; then
+        fail "$f: tar exited with ${rcs[0]}, see $STATE/logs/$n.tar.err"
+        return 1
+    fi
+    if [ "${rcs[1]}" -ne 0 ]; then
+        fail "$f: zstd exited with ${rcs[1]}, see $STATE/logs/$n.zstd.err"
+        return 1
+    fi
+    mv "$STAGING/$f~" "$STAGING/$f"
+    if ! write_manifest "$lst" "$STATE/manifest/$n.tsv" 2> "$STATE/logs/$n.manifest.err"; then
+        fail "$f: could not record file sizes, see $STATE/logs/$n.manifest.err"
+        return 1
+    fi
+    touch "$STATE/packed/$n"
+    raw=$(awk -F '\t' '{s += $2} END {printf "%d", s}' "$STATE/manifest/$n.tsv")
+    size=$(stat -c %s "$STAGING/$f")
+    echo "$raw $size" > "$STATE/logs/$n.bytes"
+    dt=$((SECONDS - t0))
+    log "$f: packed $(awk -v r="$raw" -v s="$size" 'BEGIN {printf "%.1f GB into %.1f GB (%.1fx)", r / 1e9, s / 1e9, r / (s > 0 ? s : 1)}') in ${dt} s ($((raw / (dt > 0 ? dt : 1) / 1000000)) MB/s read)"
+}
+
+# A background packer: pack, free the packer slot, then upload and check
+pack_and_upload() {
+    local n=$1 ext=$2 rc
+    pack_tar "$n" "$ext"
+    rc=$?
+    rm -f "$STAGING/$n.packing"
+    [ $rc -eq 0 ] || return $rc
+    process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1
+}
+
 if ! $DELETE_SCRATCH; then
     log "WARNING: without --delete-scratch all tar balls stay on scratch (needs space for the whole source)"
 fi
 
+# Markers left by a job that was killed while packing
+find "$STAGING" -type f -name '*.packing' -delete
+
 DONE_AT_START=$(count_done)
 STOPPED_FOR_TIME=false
 START=$SECONDS
-RAW_BYTES=0
-PACKED_BYTES=0
+PACKED_NOW=()
 for n in "${TARS[@]}"; do
     ext=${EXT_OF[$n]}
     f="$n$ext"
-    lst="$PLAN/$n.lst"
     [ -f "$STATE/done/$n" ] && continue
     [ -f "$STATE/FAILED" ] && break
 
-    if $DELETE_SCRATCH; then
-        while [ "$(staged_count)" -ge "$WINDOW" ] && [ ! -f "$STATE/FAILED" ]; do
-            sleep 30
-        done
-        [ -f "$STATE/FAILED" ] && break
-    fi
+    # Wait for a free packer and for room on scratch
+    while [ ! -f "$STATE/FAILED" ]; do
+        busy=$(packing_count)
+        if [ "$busy" -lt "$PACKERS" ] && { ! $DELETE_SCRATCH || [ $(( $(staged_count) + busy )) -lt "$WINDOW" ]; }; then
+            break
+        fi
+        sleep 10
+    done
+    [ -f "$STATE/FAILED" ] && break
 
     if [ -n "$DEADLINE" ] && [ "$(date +%s)" -ge "$DEADLINE" ]; then
         log "Less than ${MARGIN_HOURS}h left in this job, no new tar balls"
@@ -597,52 +668,32 @@ for n in "${TARS[@]}"; do
 
     if [ -f "$STATE/packed/$n" ] && [ -f "$STAGING/$f" ]; then
         log "$f: already packed, resuming upload"
-    else
-        log "$f: packing $(wc -l < "$lst") files ..."
-        t0=$SECONDS
-        rm -f "$STAGING/$f" "$STAGING/$f~" "$STATE/packed/$n"
-        if [ -n "$ext" ]; then
-            tar -b 2048 --index-file="$STATE/idx/$n.idx" -cvvf - -T "$lst" 2> "$STATE/logs/$n.tar.err" \
-                | "$ZSTD" "-$ZSTD_LEVEL" -T"$THREADS" -q -o "$STAGING/$f~" 2> "$STATE/logs/$n.zstd.err"
-            rcs=("${PIPESTATUS[@]}")
-        else
-            tar -b 2048 --index-file="$STATE/idx/$n.idx" -cvvf "$STAGING/$f~" -T "$lst" \
-                > /dev/null 2> "$STATE/logs/$n.tar.err"
-            rcs=($? 0)
-        fi
-        # tar exit 1 means a file changed while it was read, 2 a file could not be read
-        if [ "${rcs[0]}" -ne 0 ] && ${KEEP_OF[$n]} && only_changed "$STATE/logs/$n.tar.err"; then
-            log "$f: files changed while packing (tolerated, they stay in the source), see $STATE/logs/$n.tar.err"
-        elif [ "${rcs[0]}" -ne 0 ]; then
-            fail "$f: tar exited with ${rcs[0]}, see $STATE/logs/$n.tar.err"
-            break
-        fi
-        if [ "${rcs[1]}" -ne 0 ]; then
-            fail "$f: zstd exited with ${rcs[1]}, see $STATE/logs/$n.zstd.err"
-            break
-        fi
-        mv "$STAGING/$f~" "$STAGING/$f"
-        if ! write_manifest "$lst" "$STATE/manifest/$n.tsv" 2> "$STATE/logs/$n.manifest.err"; then
-            fail "$f: could not record file sizes, see $STATE/logs/$n.manifest.err"
-            break
-        fi
-        touch "$STATE/packed/$n"
-        raw=$(awk -F '\t' '{s += $2} END {printf "%d", s}' "$STATE/manifest/$n.tsv")
-        size=$(stat -c %s "$STAGING/$f")
-        RAW_BYTES=$((RAW_BYTES + raw))
-        PACKED_BYTES=$((PACKED_BYTES + size))
-        dt=$((SECONDS - t0))
-        log "$f: packed $(awk -v r="$raw" -v s="$size" 'BEGIN {printf "%.1f GB into %.1f GB (%.1fx)", r / 1e9, s / 1e9, r / (s > 0 ? s : 1)}') in ${dt} s ($((raw / (dt > 0 ? dt : 1) / 1000000)) MB/s read)"
+        process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
+        continue
     fi
 
-    process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
+    PACKED_NOW+=("$n")
+    if [ "$PACKERS" -eq 1 ]; then
+        pack_tar "$n" "$ext" || break
+        process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
+    else
+        touch "$STAGING/$n.packing"
+        pack_and_upload "$n" "$ext" &
+    fi
 done
 
-log "Waiting for running uploads to finish ..."
+log "Waiting for running packers and uploads to finish ..."
 wait
 
 NDONE=$(count_done)
 ELAPSED=$((SECONDS - START))
+RAW_BYTES=0
+PACKED_BYTES=0
+for n in "${PACKED_NOW[@]}"; do
+    [ -f "$STATE/logs/$n.bytes" ] && read -r raw size < "$STATE/logs/$n.bytes" || continue
+    RAW_BYTES=$((RAW_BYTES + raw))
+    PACKED_BYTES=$((PACKED_BYTES + size))
+done
 echo ""
 echo "========================================"
 log "$NDONE of $TOTAL tar balls uploaded and verified, run time $((ELAPSED / 3600))h $((ELAPSED % 3600 / 60))m"
