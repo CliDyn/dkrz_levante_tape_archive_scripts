@@ -53,8 +53,8 @@ usage() {
     echo "  --compare         Compare each tar ball against the source files (tar --compare)"
     echo "  --delete-scratch  Remove each staged tar ball once all enabled checks passed (needs --md5)"
     echo "  --window N        Max tar balls on scratch, being packed or waiting for upload"
-    echo "                    (default 3, or 2*packers+1 with --packers; with --delete-scratch)"
-    echo "  --packers N       Pack N tar balls at the same time (default 1); helps when reading"
+    echo "                    (default 3 with one packer, 2*packers+1 with more; with --delete-scratch)"
+    echo "  --packers N       Pack N tar balls at the same time (default 2 in awiesm3, 1 in generic); helps when reading"
     echo "                    the source, not the upload, limits the speed"
     echo "  --target-gb N     generic: target tar ball size in GB before compression (default 190)"
     echo "  --max-gb N        Maximum tar ball size in GB (generic: before compression, default 200;"
@@ -95,7 +95,7 @@ COMPARE=false
 DELETE_SCRATCH=false
 DRY_RUN=false
 WINDOW=""
-PACKERS=1
+PACKERS=""
 TARGET_GB=190
 MAX_GB=""
 MIN_GB=10
@@ -138,8 +138,9 @@ done
 [ ${#POSITIONAL[@]} -eq 2 ] || usage 1
 
 case $MODE in
-    generic) MAX_GB=${MAX_GB:-200} ;;
-    awiesm3) MAX_GB=${MAX_GB:-300}; ZSTD_LEVEL=${ZSTD_LEVEL:-3} ;;
+    generic) MAX_GB=${MAX_GB:-200}; PACKERS=${PACKERS:-1} ;;
+    # Two packers more than doubled the speed on /work (piControl, Dec 2026)
+    awiesm3) MAX_GB=${MAX_GB:-300}; ZSTD_LEVEL=${ZSTD_LEVEL:-3}; PACKERS=${PACKERS:-2} ;;
     *) die "Unknown mode: $MODE (generic or awiesm3)" ;;
 esac
 [[ $MARGIN_HOURS =~ ^[0-9]+$ ]] || die "--margin-hours needs a whole number: $MARGIN_HOURS"

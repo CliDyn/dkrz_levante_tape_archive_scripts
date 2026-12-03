@@ -95,8 +95,8 @@ Change `#SBATCH --account` in both scripts to the project that should be charged
 | `--delete-scratch` | Remove each tar ball from scratch once all enabled checks passed (needs `--md5`) |
 | `--zstd` | generic: compress tar balls with zstd, using all CPUs of the job (awiesm3 decides per tar ball) |
 | `--zstd-level N` | zstd level, default 3 (implies `--zstd`) |
-| `--window N` | Max tar balls on scratch, being packed or waiting for upload; default 3, or 2×packers+1 with `--packers` |
-| `--packers N` | Pack N tar balls at the same time, default 1. Helps when reading the source limits the speed (about 220–260 MB/s with one packer on /work); zstd threads are split between the packers |
+| `--window N` | Max tar balls on scratch, being packed or waiting for upload; default 3 with one packer, 2×packers+1 with more |
+| `--packers N` | Pack N tar balls at the same time; default 2 in awiesm3, 1 in generic. Reading the source limits the speed: one packer gets about 18–29 TB/day from /work, two got 39–50 TB/day (piControl, December 2026). zstd threads are split between the packers |
 | `--target-gb N` / `--max-gb N` | generic: tar ball size before compression, default 190 / 200 GB |
 | `--min-gb N` / `--max-gb N` | awiesm3: tar ball size on tape, default 10 / 300 GB |
 | `--years Y0-Y1` | awiesm3: only these model years, for a run that is still going (see above) |
