@@ -11,8 +11,15 @@ components. log/, config/ and the rest of the folder go into logs_config.
 Sizes are what lands on tape: compression is measured on a sample of each
 variable, and a tar ball is compressed with zstd only if that pays off.
 
+With --years Y0-Y1 only that part of a run is planned, so an experiment that
+is still running can be archived in segments. Output, restarts and run_*
+folders, logs, config and scripts with run dates in their names are filtered
+by year. Files without a year (bin, src, .venv, the experiment log, restart
+grids) go into tar balls marked 'keep': delete_source.py leaves them in place,
+and archive.sh tolerates them changing while they are packed.
+
 Writes <plan>/<tar>.lst (one absolute path per line) and <plan>/tars.tsv
-(tar name, compression, files, bytes, estimated bytes on tape).
+(tar name, compression, files, bytes, estimated bytes on tape, note, keep).
 """
 
 import argparse
@@ -32,6 +39,8 @@ ZSTD_WORTH = 1.2
 # Not archived at all (paths relative to the experiment folder)
 EXCLUDE = re.compile(r'^(input|outdata/fesom/regridded|outdata/fesom_damaged_links'
                      r'|run_[^/]+/(input|bin))$')
+# Links to FESOM files that were found damaged and replaced by an intact copy
+EXCLUDE_FILE = re.compile(r'^outdata/[^/]+/[^/]+\.damaged$')
 # run_*/work holds copies of output, restarts and of the logs in log/. Only
 # small logs that exist nowhere else are kept; the NODE, debug.root.01/02,
 # ifs.stat and XIOS logs are not.
@@ -39,10 +48,22 @@ WORK_KEEP = re.compile(r'^(debug\.root\.0[3-9]|debug\.notroot\..*|.*\.log|.*\.cl
                        r'|LPJ-GUESS_.*\.txt|.*\.env|hostlist|hostfile_srun)$')
 WORK_KEEP_MAX = 200e6
 
-# Output file names; the year must be read from these, not guessed
+# Output file names; the year must be read from these, not guessed.
+# FESOM also writes x.fesom_2137-2137.nc and x.fesom.reg_2137-2137.nc when the
+# renaming step did not run; .reg is the same grid as .gr.
 OIFS = re.compile(r'^(?P<var>.+)_(?P<y>\d{4,})-\d{4,}\.nc$')
-FESOM = re.compile(r'^(?P<var>.+?)\.fesom(?P<gr>\.gr)?\.(?P<y>\d{4,})\.nc$')
+FESOM = re.compile(r'^(?P<var>.+?)\.fesom(?P<gr>\.gr|\.reg)?[._](?P<y>\d{4,})(-\d{4,})?\.nc$')
+# A year that was run again keeps each version with the run dates appended
+# (x_2044-2044.nc_20420101-20431231); a link with the plain name points to the
+# version in use. Versions no link points to are packed apart as superseded.
+RERUN = re.compile(r'^(?P<base>.+\.nc)_\d{8}-\d{8}$')
+# Run dates in the names of run folders, logs, configs and scripts. Logs named
+# with a Slurm job id (compute_25233860.log) have no year.
+DATED = re.compile(r'(?<!\d)(?P<y>\d{4})(0[1-9]|1[0-2])\d\d-\d{8}(?!\d)')
 LPJG_PERIOD = re.compile(r'^(?P<y>\d{4,})\d{4}-\d{8,}$')
+# Year of an output file with no known pattern (work files such as
+# x_2002-2002.nc.cutz), so that --years filters it too
+ANY_YEAR = re.compile(r'[._](?P<y>\d{4})(-\d{4})?\.nc(?!\w)')
 OTHER_OUT = [OIFS, re.compile(r'^(?P<var>.+)[._](?P<y>\d{4,})\.nc$')]
 
 # Restart folders, with the offset from the year in the name to the model
@@ -56,10 +77,10 @@ RESTART = [
 
 
 class File:
-    __slots__ = ('path', 'size', 'link')
+    __slots__ = ('path', 'size', 'link', 'readable')
 
     def __init__(self, path, size, link):
-        self.path, self.size, self.link = path, size, link
+        self.path, self.size, self.link, self.readable = path, size, link, True
 
 
 def list_dir(path, work):
@@ -81,7 +102,14 @@ def list_dir(path, work):
 
 
 def set_size(f):
-    f.size = os.lstat(f.path).st_size
+    """Size of a file; -1 if it went away since the listing (a running model)."""
+    try:
+        f.size = os.lstat(f.path).st_size
+    except FileNotFoundError:
+        f.size = -1
+        return
+    # tar cannot pack a file it cannot read (often another user's file with mode 600)
+    f.readable = f.link or os.access(f.path, os.R_OK)
 
 
 def scan(pool, top):
@@ -110,6 +138,8 @@ def scan(pool, top):
     kept = []
     for f in files:
         parts = os.path.relpath(f.path, top).split('/')
+        if f.size < 0:
+            continue
         if len(parts) == 3 and parts[0].startswith('run_') and parts[1] == 'work' and f.size > WORK_KEEP_MAX:
             work_skipped += 1
         else:
@@ -120,9 +150,12 @@ def scan(pool, top):
 def zstd_sample(zstd, f):
     """Bytes read and bytes after zstd -3 for a sample from the middle of a file."""
     n = min(SAMPLE, f.size)
-    with open(f.path, 'rb') as fh:
-        fh.seek((f.size - n) // 2)
-        data = fh.read(n)
+    try:
+        with open(f.path, 'rb') as fh:
+            fh.seek((f.size - n) // 2)
+            data = fh.read(n)
+    except OSError:
+        return 0, 0   # went away or became unreadable since the scan
     out = subprocess.run([zstd, '-3', '-q', '-c'], input=data, stdout=subprocess.PIPE, check=True).stdout
     return len(data), len(out)
 
@@ -131,7 +164,8 @@ def measure(pool, zstd, groups, per_group=1):
     """Compression ratio per group, sampled from its largest regular files."""
     jobs = []
     for key, files in groups.items():
-        regular = sorted((f for f in files if not f.link and f.size >= 4096), key=lambda f: -f.size)
+        regular = sorted((f for f in files if not f.link and f.readable and f.size >= 4096),
+                         key=lambda f: -f.size)
         jobs.extend((key, f) for f in regular[:per_group])
     sums = defaultdict(lambda: [0, 0])
     for (key, _), (raw, packed) in zip(jobs, pool.map(lambda j: zstd_sample(zstd, j[1]), jobs)):
@@ -141,8 +175,8 @@ def measure(pool, zstd, groups, per_group=1):
 
 
 class Tar:
-    def __init__(self, name, files, ratio, note=''):
-        self.name, self.files, self.note = name, files, note
+    def __init__(self, name, files, ratio, note='', keep=False):
+        self.name, self.files, self.note, self.keep = name, files, note, keep
         self.raw = sum(f.size for f in files)
         self.compress = 'zstd' if ratio >= ZSTD_WORTH else 'none'
         self.tape = self.raw / ratio if self.compress == 'zstd' else self.raw
@@ -190,33 +224,58 @@ def numbered(name, i, n):
     return name if n == 1 else '%s_%d' % (name, i + 1)
 
 
+def link_target(f):
+    """Absolute path a link points to, or None."""
+    try:
+        return os.path.normpath(os.path.join(os.path.dirname(f.path), os.readlink(f.path)))
+    except OSError:
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('source')
     parser.add_argument('plan')
     parser.add_argument('--min-gb', type=float, default=10)
     parser.add_argument('--max-gb', type=float, default=300)
+    parser.add_argument('--years', help='only plan these model years, e.g. 1850-2049')
     parser.add_argument('--zstd', default='zstd')
     parser.add_argument('--jobs', type=int, default=32)
     args = parser.parse_args()
     lo, hi = args.min_gb * GB, args.max_gb * GB
     top = os.path.abspath(args.source)
+    y0 = y1 = None
+    if args.years:
+        m = re.match(r'^(\d{4,})-(\d{4,})$', args.years)
+        if not m or int(m.group(1)) > int(m.group(2)):
+            sys.exit('ERROR: --years needs FIRST-LAST, e.g. 1850-2049')
+        y0, y1 = int(m.group(1)), int(m.group(2))
+    segment = y0 is not None
 
     pool = ThreadPoolExecutor(args.jobs)
     files, excluded, work_skipped = scan(pool, top)
+    damaged = [f for f in files if EXCLUDE_FILE.match(os.path.relpath(f.path, top))]
+    files = [f for f in files if not EXCLUDE_FILE.match(os.path.relpath(f.path, top))]
+    link_targets = set(pool.map(link_target, [f for f in files
+                                              if f.link and f.path.startswith(top + '/outdata/')]))
 
     # Classify every file
     output = defaultdict(list)       # (component, variable) -> files
-    output_year = {}                 # path -> year
+    superseded = defaultdict(list)   # component -> earlier versions of rerun years
+    year_of = {}                     # path -> model year
     restarts = defaultdict(list)     # (year, component) -> files
     restart_common = []
-    logs = []
+    logs = []                        # logs, config and scripts with run dates in the path
+    logs_undated = []                # the same without; they may still change in a running experiment
     unmatched = defaultdict(list)    # folder -> files
     for f in files:
         rel = os.path.relpath(f.path, top)
         parts = rel.split('/')
         if parts[0] == 'outdata' and len(parts) >= 3:
             comp, name = parts[1], parts[-1]
+            rerun = RERUN.match(name) if len(parts) == 3 else None
+            if rerun:
+                name = rerun.group('base')
             m = None
             if comp == 'oifs' and len(parts) == 3:
                 m = OIFS.match(name)
@@ -234,9 +293,15 @@ def main():
                 m = next((p.match(name) for p in OTHER_OUT if p.match(name)), None)
                 var = m and m.group('var')
             if m:
-                output[(comp, var)].append(f)
-                output_year[f.path] = int(m.group('y'))
+                year_of[f.path] = int(m.group('y'))
+                if rerun and f.path not in link_targets:
+                    superseded[comp].append(f)
+                else:
+                    output[(comp, var)].append(f)
             else:
+                y = ANY_YEAR.search(parts[-1])
+                if y:
+                    year_of[f.path] = int(y.group('y'))
                 unmatched['/'.join(parts[:2])].append(f)
         elif parts[0] == 'restart' and len(parts) >= 3:
             sub = '/'.join(parts[1:])
@@ -248,7 +313,41 @@ def main():
             else:
                 restart_common.append(f)
         else:
-            logs.append(f)
+            m = DATED.search(rel)
+            if m:
+                year_of[f.path] = int(m.group('y'))
+                logs.append(f)
+            else:
+                logs_undated.append(f)
+
+    # Only the years asked for. Restarts from before the first output year are
+    # the initial state and go with the segment that holds that year.
+    later = []
+    if segment:
+        def in_years(y):
+            return y0 <= y <= y1
+        first = min((year_of[f.path] for fs in output.values() for f in fs), default=y0)
+
+        def split(fs):
+            later.extend(f for f in fs if not in_years(year_of[f.path]))
+            return [f for f in fs if in_years(year_of[f.path])]
+        for group in (output, superseded):
+            for key in list(group):
+                group[key] = split(group[key])
+                if not group[key]:
+                    del group[key]
+        logs = split(logs)
+        for folder in list(unmatched):
+            fs = unmatched[folder]
+            unmatched[folder] = [f for f in fs if f.path not in year_of or in_years(year_of[f.path])]
+            later.extend(f for f in fs if f.path in year_of and not in_years(year_of[f.path]))
+            if not unmatched[folder]:
+                del unmatched[folder]
+        for year, comp in list(restarts):
+            if not (in_years(year) or (year < first and in_years(first))):
+                later.extend(restarts.pop((year, comp)))
+    else:
+        logs, logs_undated = logs + logs_undated, []
 
     tars = []
 
@@ -265,7 +364,7 @@ def main():
         per_year = defaultdict(float)
         by_year = defaultdict(list)
         for f in fs:
-            y = output_year[f.path]
+            y = year_of[f.path]
             per_year[y] += f.size / (r if r >= ZSTD_WORTH else 1.0)
             by_year[y].append(f)
         for chunk in split_years(per_year, lo, hi):
@@ -277,10 +376,22 @@ def main():
             members = [f for _, fs, _ in bundle for f in fs]
             raw = sum(f.size for f in members)
             tape = sum(sum(f.size for f in fs) / (r if r >= ZSTD_WORTH else 1.0) for _, fs, r in bundle)
-            years = [output_year[f.path] for f in members]
+            years = [year_of[f.path] for f in members]
             name = '%s/%s_bundle_%d-%d.tar' % (comp, numbered(stream, i, len(bundles)), min(years), max(years))
             tars.append(Tar(name, members, raw / tape if tape else 1.0,
                             '%d variables: %s' % (len(bundle), ' '.join(v for v, _, _ in bundle))))
+
+    # Earlier versions of years that were run again, by year
+    for comp, fs in sorted(superseded.items()):
+        r = measure(pool, args.zstd, {'s': fs}, 5)['s']
+        items = [(f.size / (r if r >= ZSTD_WORTH else 1.0), f)
+                 for f in sorted(fs, key=lambda f: (year_of[f.path], f.path))]
+        bundles = fill(items, lo, hi)
+        for i, b in enumerate(bundles):
+            years = [year_of[f.path] for f in b]
+            tars.append(Tar('%s/%s_%d-%d.tar' % (comp, numbered('superseded', i, len(bundles)),
+                                                min(years), max(years)), b, r,
+                            'versions of rerun years that no link points to'))
 
     # Restarts: one tar ball per date with every component
     comp_files = defaultdict(list)
@@ -300,7 +411,7 @@ def main():
     if restart_common:
         r = measure(pool, args.zstd, {'c': restart_common}, 5)['c']
         tars.append(Tar('restart/restart_common.tar', restart_common, r,
-                        'restart files without a date (grids, weights, links)'))
+                        'restart files without a date (grids, weights, links)', keep=segment))
 
     # Logs, config and everything else that is not output or restart
     for folder, fs in sorted(unmatched.items()):
@@ -308,12 +419,16 @@ def main():
         bundles = fill([(f.size / r, f) for f in sorted(fs, key=lambda f: f.path)], lo, hi)
         for i, b in enumerate(bundles):
             tars.append(Tar('other/%s.tar' % numbered(folder.replace('/', '_'), i, len(bundles)), b, r,
-                            'no known name pattern in ' + folder))
-    if logs:
-        r = measure(pool, args.zstd, {'l': logs}, 10)['l']
-        bundles = fill([(f.size / r, f) for f in sorted(logs, key=lambda f: f.path)], lo, hi)
+                            'no known name pattern in ' + folder, keep=segment))
+    for name, fs, keep in (('logs_config', logs, False), ('logs_config_undated', logs_undated, True)):
+        if not fs:
+            continue
+        r = measure(pool, args.zstd, {'l': fs}, 10)['l']
+        bundles = fill([(f.size / r, f) for f in sorted(fs, key=lambda f: f.path)], lo, hi)
         for i, b in enumerate(bundles):
-            tars.append(Tar(numbered('logs_config', i, len(bundles)) + '.tar', b, r))
+            tars.append(Tar(numbered(name, i, len(bundles)) + '.tar', b, r,
+                            'files without a year, snapshot of the running experiment' if keep else '',
+                            keep=keep))
 
     names = [t.name for t in tars]
     if len(set(names)) != len(names):
@@ -328,12 +443,15 @@ def main():
                 out.write(f.path + '\n')
     with open(os.path.join(args.plan, 'tars.tsv'), 'w', **ENC) as out:
         for t in tars:
-            out.write('%s\t%s\t%d\t%d\t%d\t%s\n' % (t.name, t.compress, len(t.files), t.raw, t.tape, t.note))
+            out.write('%s\t%s\t%d\t%d\t%d\t%s\t%s\n' % (t.name, t.compress, len(t.files), t.raw, t.tape,
+                                                     t.note, 'keep' if t.keep else ''))
 
     # Report
     def kind(t):
         return t.name.split('/')[0] if '/' in t.name else t.name.split('_')[0]
     print('Source: %s' % top)
+    if segment:
+        print('Years:  %d-%d' % (y0, y1))
     print('Tar balls %d-%d GB on tape (estimate), compressed with zstd where it shrinks them %.1fx or more'
           % (args.min_gb, args.max_gb, ZSTD_WORTH))
     print('')
@@ -357,12 +475,33 @@ def main():
         print('  %s/%s' % (d, ' (%d folders)' % n if n > 1 else ''))
     print('  run_*/work: %d files and folders - copies of output, restarts and of the logs in log/'
           % work_skipped)
+    if damaged:
+        print('  %d links to damaged files (*.damaged) in outdata, e.g. %s'
+              % (len(damaged), os.path.relpath(damaged[0].path, top)))
+    if later:
+        print('  %d files outside %d-%d (%.0f GB), for a later archive'
+              % (len(later), y0, y1, sum(f.size for f in later) / GB))
+    kept = [t for t in tars if t.keep]
+    if kept:
+        print('')
+        print('Packed, but delete_source leaves them in place (no year, the experiment may still use them):')
+        for t in kept:
+            print('  %s: %d files, %.1f GB' % (t.name, len(t.files), t.raw / GB))
     if unmatched:
         print('')
         print('No known name pattern, packed by folder into other/:')
         for folder, fs in sorted(unmatched.items()):
             print('  %s: %d files, %.1f GB, e.g. %s' % (folder, len(fs), sum(f.size for f in fs) / GB,
                                                      os.path.basename(fs[0].path)))
+    unreadable = sorted(os.path.relpath(f.path, top) for t in tars for f in t.files if not f.readable)
+    if unreadable:
+        print('')
+        print('NOT READABLE for you, packing would fail; the owner must make them readable '
+              '(chmod -R g+rX) or remove them:')
+        for p in unreadable[:30]:
+            print('  ' + p)
+        if len(unreadable) > 30:
+            print('  ... (%d more)' % (len(unreadable) - 30))
     big = [t for t in tars if t.tape > hi]
     if big:
         print('')
