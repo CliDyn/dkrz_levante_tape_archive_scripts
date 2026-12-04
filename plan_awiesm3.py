@@ -199,7 +199,10 @@ def split_years(per_year, lo, hi):
         last = sum(per_year[y] for y in chunks[-1])
         prev = sum(per_year[y] for y in chunks[-2])
         if last < lo and last + prev <= hi:
-            chunks[-2] += chunks.pop()
+            # pop first: 'chunks[-2] += chunks.pop()' assigns to the index
+            # taken before the pop, overwriting the chunk before
+            tail = chunks.pop()
+            chunks[-1] = chunks[-1] + tail
     return chunks
 
 
@@ -432,7 +435,8 @@ def main():
 
     names = [t.name for t in tars]
     if len(set(names)) != len(names):
-        sys.exit('ERROR: duplicate tar ball names')
+        dup = sorted(set(n for n in names if names.count(n) > 1))
+        sys.exit('ERROR: duplicate tar ball names: ' + ' '.join(dup[:10]))
 
     # Write the plan
     for t in tars:
