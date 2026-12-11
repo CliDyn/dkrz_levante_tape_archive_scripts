@@ -423,13 +423,17 @@ remote_dir() {
 
 # Copy one file into an archive folder with atlas and wait for the copy job to end
 upload_file() {
-    local src=$1 dir=$2 out id state items errors=0 waited=0
-    out=$(atlas cp --force --checksum md5 "$src" "$dir/" 2>&1)
-    id=$(sed -n 's/.*copy job submitted: *\([0-9][0-9]*\).*/\1/p' <<<"$out")
-    if [ -z "$id" ]; then
-        echo "atlas cp did not start: $out"
-        return 1
-    fi
+    local src=$1 dir=$2 out id state items errors=0 waited=0 try
+    # Connection errors when starting the copy are often brief (one stopped
+    # piControl for 4 days), so try a few times; --force makes a retry safe
+    for try in 1 2 3 4 5; do
+        out=$(atlas cp --force --checksum md5 "$src" "$dir/" 2>&1)
+        id=$(sed -n 's/.*copy job submitted: *\([0-9][0-9]*\).*/\1/p' <<<"$out")
+        [ -n "$id" ] && break
+        echo "atlas cp did not start (try $try of 5): $out"
+        [ $try -lt 5 ] && sleep 120
+    done
+    [ -n "$id" ] || return 1
     echo "atlas copy job $id started for $(basename "$src")"
     while true; do
         sleep 30
@@ -464,7 +468,13 @@ upload_file() {
 }
 
 remote_md5() {
-    atlas checksum "$1" 2>/dev/null | sed -n 's/.*: md5:\([0-9a-f]\{32\}\).*/\1/p' | head -1
+    local sum try
+    for try in 1 2 3; do
+        sum=$(atlas checksum "$1" 2>/dev/null | sed -n 's/.*: md5:\([0-9a-f]\{32\}\).*/\1/p' | head -1)
+        [ -n "$sum" ] && break
+        [ $try -lt 3 ] && sleep 60
+    done
+    echo "$sum"
 }
 
 process_tar() {
