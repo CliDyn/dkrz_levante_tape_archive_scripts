@@ -62,6 +62,8 @@ usage() {
     echo "  --min-gb N        awiesm3: smaller variables are bundled (default 10)"
     echo "  --years Y0-Y1     awiesm3: only these model years, for a run that is still going on."
     echo "                    Files without a year are packed as a snapshot and never deleted"
+    echo "  --exclude GLOB    awiesm3: leave out files and folders whose path below SOURCE matches"
+    echo "                    (repeatable, e.g. 'outdata_*_crash*'); they stay in the source"
     echo "  --zstd            generic: compress tar balls with zstd (.tar.zst), using all CPUs of the job."
     echo "                    awiesm3 decides per tar ball and always compresses where it pays off"
     echo "  --zstd-level N    zstd compression level (default 3, implies --zstd)"
@@ -100,6 +102,7 @@ TARGET_GB=190
 MAX_GB=""
 MIN_GB=10
 YEARS=""
+EXCLUDES=()
 STAGING=""
 STATE=""
 GROUP=""
@@ -120,6 +123,7 @@ while [[ $# -gt 0 ]]; do
         --max-gb) MAX_GB=$2; shift ;;
         --min-gb) MIN_GB=$2; shift ;;
         --years) YEARS=$2; shift ;;
+        --exclude) EXCLUDES+=("$2"); shift ;;
         --group) GROUP=$2; shift ;;
         --zstd) ZSTD_LEVEL=${ZSTD_LEVEL:-3} ;;
         --zstd-level) ZSTD_LEVEL=$2; shift ;;
@@ -155,6 +159,8 @@ DEST=${POSITIONAL[1]%/}
 [[ $DEST == /hsm/* ]] || die "Destination must be in the archive (/hsm/...): $DEST"
 NAME=$(basename "$SOURCE")
 # A part of a run gets its own name, and with it its own state and staging folders
+[ ${#EXCLUDES[@]} -eq 0 ] || [ "$MODE" = awiesm3 ] || die "--exclude needs --mode awiesm3"
+EXCLUDE_LIST=$(IFS='|'; echo "${EXCLUDES[*]}")
 if [ -n "$YEARS" ]; then
     [ "$MODE" = awiesm3 ] || die "--years needs --mode awiesm3"
     [[ $YEARS =~ ^([0-9]{4,})-([0-9]{4,})$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] \
@@ -258,6 +264,7 @@ echo "  State:          $STATE"
 echo "  Group:          $GROUP"
 if [ "$MODE" = awiesm3 ]; then
     echo "  Years:          ${YEARS:-all}"
+    [ ${#EXCLUDES[@]} -eq 0 ] || echo "  Left out:       ${EXCLUDES[*]}"
     echo "  Tar size:       ${MIN_GB}-${MAX_GB}GB on tape"
     echo "  Compression:    zstd level $ZSTD_LEVEL where it pays off, $THREADS threads per packer"
 else
@@ -311,9 +318,12 @@ if [ -f "$CONFIG" ]; then
         || die "$STATE was used with compression '${old:-none}', this run uses '$COMPRESS'"
     old=$(awk -F '\t' '$1 == "YEARS" {print $2}' "$CONFIG")
     [ "${old:-all}" = "${YEARS:-all}" ] || die "$STATE was used for years '${old:-all}', this run uses '${YEARS:-all}'"
+    old=$(awk -F '\t' '$1 == "EXCLUDE" {print $2}' "$CONFIG")
+    [ "$old" = "$EXCLUDE_LIST" ] || die "$STATE was used with --exclude '$old', this run uses '$EXCLUDE_LIST'"
 else
     printf 'SOURCE\t%s\nDEST\t%s\nNAME\t%s\nCOMPRESS\t%s\nMODE\t%s\nYEARS\t%s\n' \
         "$SOURCE" "$DEST" "$NAME" "$COMPRESS" "$MODE" "${YEARS:-all}" > "$CONFIG"
+    [ -z "$EXCLUDE_LIST" ] || printf 'EXCLUDE\t%s\n' "$EXCLUDE_LIST" >> "$CONFIG"
 fi
 
 # Archive folders this run creates get $GROUP at the end; existing ones are left alone
@@ -342,12 +352,14 @@ rm -f "$STATE/ALL_OK" "$STATE/delete_source.sh"
 # =============================================================================
 
 PLAN="$STATE/plan"
+EXCLUDE_ARGS=()
+for g in "${EXCLUDES[@]}"; do EXCLUDE_ARGS+=(--exclude "$g"); done
 if [ ! -f "$STATE/plan.ok" ]; then
     rm -rf "${PLAN:?}"/*
     if [ "$MODE" = awiesm3 ]; then
         log "Planning tar balls with plan_awiesm3.py (scans the source and samples compression) ..."
         /usr/bin/python3 -I "$SCRIPT_DIR/plan_awiesm3.py" --min-gb "$MIN_GB" --max-gb "$MAX_GB" \
-            ${YEARS:+--years "$YEARS"} --zstd "$ZSTD" "$SOURCE" "$PLAN" > "$STATE/plan.log" 2>&1
+            ${YEARS:+--years "$YEARS"} "${EXCLUDE_ARGS[@]}" --zstd "$ZSTD" "$SOURCE" "$PLAN" > "$STATE/plan.log" 2>&1
         rc=$?
         [ $rc -eq 0 ] || die "plan_awiesm3.py failed (exit $rc), see $STATE/plan.log"
     else

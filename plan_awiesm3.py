@@ -23,6 +23,7 @@ Writes <plan>/<tar>.lst (one absolute path per line) and <plan>/tars.tsv
 """
 
 import argparse
+import fnmatch
 import os
 import re
 import subprocess
@@ -112,13 +113,14 @@ def set_size(f):
     f.readable = f.link or os.access(f.path, os.R_OK)
 
 
-def scan(pool, top):
+def scan(pool, top, user_exclude=()):
     """Return all files below top, the excluded folders and the number of run_*/work entries left out.
 
     A stat of a large file on Lustre asks the storage servers for its size and
     is slow, so sizes are taken in parallel after the listing.
     """
     files, excluded, work_skipped = [], [], 0
+    skip = lambda rel: any(fnmatch.fnmatchcase(rel, g) for g in user_exclude)
     pending = {pool.submit(list_dir, top, False)}
     while pending:
         finished, pending = wait(pending, return_when=FIRST_COMPLETED)
@@ -129,7 +131,7 @@ def scan(pool, top):
             for d in dirs:
                 rel = os.path.relpath(d, top)
                 parts = rel.split('/')
-                if EXCLUDE.match(rel):
+                if EXCLUDE.match(rel) or skip(rel):
                     excluded.append(rel)
                 else:
                     work = len(parts) == 2 and parts[0].startswith('run_') and parts[1] == 'work'
@@ -139,6 +141,9 @@ def scan(pool, top):
     for f in files:
         parts = os.path.relpath(f.path, top).split('/')
         if f.size < 0:
+            continue
+        if skip('/'.join(parts)):
+            excluded.append('/'.join(parts))
             continue
         if len(parts) == 3 and parts[0].startswith('run_') and parts[1] == 'work' and f.size > WORK_KEEP_MAX:
             work_skipped += 1
@@ -244,6 +249,8 @@ def main():
     parser.add_argument('--years', help='only plan these model years, e.g. 1850-2049')
     parser.add_argument('--zstd', default='zstd')
     parser.add_argument('--jobs', type=int, default=32)
+    parser.add_argument('--exclude', action='append', default=[], metavar='GLOB',
+                        help='leave out files and folders whose path below source matches (repeatable)')
     args = parser.parse_args()
     lo, hi = args.min_gb * GB, args.max_gb * GB
     top = os.path.abspath(args.source)
@@ -256,7 +263,7 @@ def main():
     segment = y0 is not None
 
     pool = ThreadPoolExecutor(args.jobs)
-    files, excluded, work_skipped = scan(pool, top)
+    files, excluded, work_skipped = scan(pool, top, args.exclude)
     damaged = [f for f in files if EXCLUDE_FILE.match(os.path.relpath(f.path, top))]
     files = [f for f in files if not EXCLUDE_FILE.match(os.path.relpath(f.path, top))]
     link_targets = set(pool.map(link_target, [f for f in files
@@ -476,7 +483,8 @@ def main():
     for d in excluded:
         folders[re.sub(r'^run_[^/]+/', 'run_*/', d)] += 1
     for d, n in sorted(folders.items()):
-        print('  %s/%s' % (d, ' (%d folders)' % n if n > 1 else ''))
+        slash = '' if os.path.isfile(os.path.join(top, d)) else '/'
+        print('  %s%s%s' % (d, slash, ' (%d folders)' % n if n > 1 else ''))
     print('  run_*/work: %d files and folders - copies of output, restarts and of the logs in log/'
           % work_skipped)
     if damaged:

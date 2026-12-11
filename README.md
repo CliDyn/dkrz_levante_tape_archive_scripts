@@ -100,6 +100,7 @@ Change `#SBATCH --account` in both scripts to the project that should be charged
 | `--target-gb N` / `--max-gb N` | generic: tar ball size before compression, default 190 / 200 GB |
 | `--min-gb N` / `--max-gb N` | awiesm3: tar ball size on tape, default 10 / 300 GB |
 | `--years Y0-Y1` | awiesm3: only these model years, for a run that is still going (see above) |
+| `--exclude GLOB` | awiesm3: leave out files and folders whose path below SOURCE matches (repeatable, e.g. `'outdata_*_crash*'`), for files that are not readable or not wanted. They stay in the source, `delete_source.sh` lists them as never packed, and the plan lists them under "Not archived" |
 | `--group NAME` | Group of the archived files and of folders the run creates, default the project in DEST |
 | `--staging DIR` | Tar balls, default `/scratch/<u>/<user>/archive_staging/<name>` |
 | `--state DIR` | Plan, logs, checksums, `delete_source.sh`, default `/work/<project>/<user>/archive_state/<name>` |
