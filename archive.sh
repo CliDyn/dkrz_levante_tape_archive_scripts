@@ -479,6 +479,29 @@ upload_file() {
     done
 }
 
+# atlas chown, retried like the upload: one brief connection error stopped
+# historical for good otherwise
+atlas_chown() {
+    local try
+    for try in 1 2 3; do
+        atlas chown "$@" && return 0
+        [ $try -lt 3 ] && sleep 60
+    done
+    return 1
+}
+
+# Wait for a background check and return the exit code it wrote to RCFILE.
+# With several packers, bash at times no longer knows a finished background
+# job when it is waited for ("pid ... is not a child of this shell", exit 127;
+# this stopped piControl), so the exit code comes from the file.
+wait_rc() {
+    local pid=$1 rcfile=$2
+    wait "$pid" 2>/dev/null
+    while [ ! -s "$rcfile" ] && kill -0 "$pid" 2>/dev/null; do sleep 10; done
+    [ -s "$rcfile" ] || { echo "no exit code in $rcfile"; return 255; }
+    return "$(cat "$rcfile")"
+}
+
 remote_md5() {
     local sum try
     for try in 1 2 3; do
@@ -495,21 +518,24 @@ process_tar() {
     local tarfile="$STAGING/$f" pid_md5="" pid_cmp="" ok=true rc l r
     local t0=$SECONDS
 
+    rm -f "$STATE/logs/$n.md5.rc" "$STATE/logs/$n.compare.rc"
     if $MD5; then
-        md5sum "$tarfile" > "$STATE/md5/$n.local" &
+        { md5sum "$tarfile" > "$STATE/md5/$n.local"; echo $? > "$STATE/logs/$n.md5.rc"; } &
         pid_md5=$!
     fi
     if $COMPARE; then
         if [ -n "$ext" ]; then
-            { "$ZSTD" -dcq "$tarfile" | tar -b 2048 -C / -df -; } > "$STATE/logs/$n.compare" 2>&1 &
+            { { "$ZSTD" -dcq "$tarfile" | tar -b 2048 -C / -df -; } > "$STATE/logs/$n.compare" 2>&1
+              echo $? > "$STATE/logs/$n.compare.rc"; } &
         else
-            tar -b 2048 -C / -df "$tarfile" > "$STATE/logs/$n.compare" 2>&1 &
+            { tar -b 2048 -C / -df "$tarfile" > "$STATE/logs/$n.compare" 2>&1
+              echo $? > "$STATE/logs/$n.compare.rc"; } &
         fi
         pid_cmp=$!
     fi
 
     if upload_file "$tarfile" "$(dirname "$DEST/$f")"; then
-        if ! atlas chown "$OWNER" "$DEST/$f"; then
+        if ! atlas_chown "$OWNER" "$DEST/$f"; then
             echo "atlas chown $OWNER $DEST/$f failed"
             ok=false
         fi
@@ -517,12 +543,12 @@ process_tar() {
         ok=false
     fi
 
-    if [ -n "$pid_md5" ] && ! wait "$pid_md5"; then
+    if [ -n "$pid_md5" ] && ! wait_rc "$pid_md5" "$STATE/logs/$n.md5.rc"; then
         echo "md5sum of $tarfile failed"
         ok=false
     fi
     if [ -n "$pid_cmp" ]; then
-        wait "$pid_cmp"
+        wait_rc "$pid_cmp" "$STATE/logs/$n.compare.rc"
         rc=$?
         if [ $rc -eq 0 ]; then
             touch "$STATE/compare/$n.ok"
@@ -769,11 +795,11 @@ for f in "$STATE/INDEX.txt" "$STAGING/${NAME}_meta.tar"; do
     l=$(md5sum "$f" | cut -d' ' -f1)
     r=$(remote_md5 "$DEST/$(basename "$f")")
     [ "$l" = "$r" ] || die "md5 mismatch for $(basename "$f"): local $l, archive $r"
-    atlas chown "$OWNER" "$DEST/$(basename "$f")" > /dev/null || die "atlas chown of $(basename "$f") failed"
+    atlas_chown "$OWNER" "$DEST/$(basename "$f")" > /dev/null || die "atlas chown of $(basename "$f") failed"
 done
 rm -f "$STAGING/${NAME}_meta.tar"
 while read -r d; do
-    atlas chown "$OWNER" "$d" > /dev/null || die "atlas chown of $d failed"
+    atlas_chown "$OWNER" "$d" > /dev/null || die "atlas chown of $d failed"
 done < "$STATE/new_dirs"
 
 echo ""
