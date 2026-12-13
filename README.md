@@ -91,7 +91,7 @@ Change `#SBATCH --account` in both scripts to the project that should be charged
 |--------|-------------|
 | `--mode MODE` | `generic` (default, packems) or `awiesm3` (per-variable tar balls) |
 | `--md5` | Compare `md5sum` of each local tar ball with the md5 stored in the archive |
-| `--compare` | Compare each tar ball against the source files (`tar --compare`) |
+| `--compare` | Compare each tar ball against the source files (`tar --compare`); when it finds differences it compares once more, because a brief read error on /work looks like one |
 | `--delete-scratch` | Remove each tar ball from scratch once all enabled checks passed (needs `--md5`) |
 | `--zstd` | generic: compress tar balls with zstd, using all CPUs of the job (awiesm3 decides per tar ball) |
 | `--zstd-level N` | zstd level, default 3 (implies `--zstd`) |

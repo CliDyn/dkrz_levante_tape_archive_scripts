@@ -502,6 +502,15 @@ wait_rc() {
     return "$(cat "$rcfile")"
 }
 
+# Compare a tar ball (TARFILE EXT) against the source files
+compare_tar() {
+    if [ -n "$2" ]; then
+        "$ZSTD" -dcq "$1" | tar -b 2048 -C / -df -
+    else
+        tar -b 2048 -C / -df "$1"
+    fi
+}
+
 remote_md5() {
     local sum try
     for try in 1 2 3; do
@@ -524,13 +533,8 @@ process_tar() {
         pid_md5=$!
     fi
     if $COMPARE; then
-        if [ -n "$ext" ]; then
-            { { "$ZSTD" -dcq "$tarfile" | tar -b 2048 -C / -df -; } > "$STATE/logs/$n.compare" 2>&1
-              echo $? > "$STATE/logs/$n.compare.rc"; } &
-        else
-            { tar -b 2048 -C / -df "$tarfile" > "$STATE/logs/$n.compare" 2>&1
-              echo $? > "$STATE/logs/$n.compare.rc"; } &
-        fi
+        { compare_tar "$tarfile" "$ext" > "$STATE/logs/$n.compare" 2>&1
+          echo $? > "$STATE/logs/$n.compare.rc"; } &
         pid_cmp=$!
     fi
 
@@ -550,6 +554,17 @@ process_tar() {
     if [ -n "$pid_cmp" ]; then
         wait_rc "$pid_cmp" "$STATE/logs/$n.compare.rc"
         rc=$?
+        if [ $rc -ne 0 ] && ! { [ $rc -eq 1 ] && $keep; }; then
+            # A brief read error on /work looks like a difference ("Could only
+            # read 445440 of 1048576 bytes"; stopped historical), so compare once
+            # more. A file that really changed differs the second time as well.
+            echo "tar --compare found differences (exit $rc), comparing once more:"
+            head -5 "$STATE/logs/$n.compare"
+            mv "$STATE/logs/$n.compare" "$STATE/logs/$n.compare.1"
+            compare_tar "$tarfile" "$ext" > "$STATE/logs/$n.compare" 2>&1
+            rc=$?
+            [ $rc -eq 0 ] && echo "second tar --compare found no differences"
+        fi
         if [ $rc -eq 0 ]; then
             touch "$STATE/compare/$n.ok"
         elif [ $rc -eq 1 ] && $keep; then
