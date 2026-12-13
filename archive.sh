@@ -703,10 +703,30 @@ DONE_AT_START=$(count_done)
 STOPPED_FOR_TIME=false
 START=$SECONDS
 PACKED_NOW=()
+
+# Tar balls a previous job packed but did not finish uploading. Start them all
+# now: they already sit on scratch, so waiting for room there before them would
+# wait forever when they fill the whole window.
+declare -A RESUMED=()
 for n in "${TARS[@]}"; do
     ext=${EXT_OF[$n]}
     f="$n$ext"
     [ -f "$STATE/done/$n" ] && continue
+    [ -f "$STATE/packed/$n" ] && [ -f "$STAGING/$f" ] || continue
+    if [[ $n == */* ]] && ! remote_dir "$(dirname "$DEST/$n")"; then
+        fail "$f: could not create $(dirname "$DEST/$n") in the archive"
+        break
+    fi
+    log "$f: already packed, resuming upload"
+    process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
+    RESUMED[$n]=1
+done
+
+for n in "${TARS[@]}"; do
+    ext=${EXT_OF[$n]}
+    f="$n$ext"
+    [ -f "$STATE/done/$n" ] && continue
+    [ -n "${RESUMED[$n]:-}" ] && continue
     [ -f "$STATE/FAILED" ] && break
 
     # Wait for a free packer and for room on scratch
@@ -728,12 +748,6 @@ for n in "${TARS[@]}"; do
     if [[ $n == */* ]] && ! remote_dir "$(dirname "$DEST/$n")"; then
         fail "$f: could not create $(dirname "$DEST/$n") in the archive"
         break
-    fi
-
-    if [ -f "$STATE/packed/$n" ] && [ -f "$STAGING/$f" ]; then
-        log "$f: already packed, resuming upload"
-        process_tar "$n" "$ext" "${KEEP_OF[$n]}" > "$STATE/logs/$n.log" 2>&1 &
-        continue
     fi
 
     PACKED_NOW+=("$n")
