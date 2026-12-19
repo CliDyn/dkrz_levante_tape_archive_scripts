@@ -789,7 +789,9 @@ if [ "$NDONE" -ne "$TOTAL" ]; then
         partition=$(sed -n 's/.* Partition=\([^ ]*\).*/\1/p' <<<"$JOB_INFO")
         timelimit=$(sed -n 's/.* TimeLimit=\([^ ]*\).*/\1/p' <<<"$JOB_INFO")
         stdout=$(sed -n 's/^ *StdOut=\(.*\)$/\1/p' <<<"$JOB_INFO")
-        out=$(sbatch --parsable --dependency=afterany:"$SLURM_JOB_ID" \
+        # Keep the job name, so lanes queued with --dependency=singleton stay one job at a time
+        jobname=$(sed -n 's/.* JobName=\([^ ]*\).*/\1/p' <<<"$JOB_INFO" | head -1)
+        out=$(sbatch --parsable --dependency=afterany:"$SLURM_JOB_ID" --job-name="${jobname:-archive}" \
                 --account="$account" --partition="$partition" --time="$timelimit" \
                 --output="$(dirname "$stdout")/archive_%j.log" \
                 "$TOOL/archive.sh" "${ORIG_ARGS[@]}" 2>&1) \
